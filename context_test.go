@@ -9,7 +9,9 @@ package resty
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -394,6 +396,98 @@ func TestRequestTimeoutContextReleasedOnDoNotParseResponse(t *testing.T) {
 	_ = resp.Body.Close()
 
 	assertNotNil(t, tr.ctx.Err(), "expected timeout context to be cancelled after body is closed")
+}
+
+func TestRequestTimeoutAppliesWithParentDeadline(t *testing.T) {
+	tr := &ctxCaptureTransport{
+		rt: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			<-r.Context().Done()
+			return nil, r.Context().Err()
+		}),
+	}
+
+	parent, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	_, err := dcnl().SetTransport(tr).
+		SetTimeout(50 * time.Millisecond).
+		R().
+		SetContext(parent).
+		Get("http://example.test")
+	elapsed := time.Since(start)
+
+	assertErrorIs(t, context.DeadlineExceeded, err)
+	assertTrue(t, elapsed < 300*time.Millisecond,
+		"expected the request timeout to win over the longer parent deadline")
+}
+
+func TestRequestTimeoutIndependentAcrossRetries(t *testing.T) {
+	var attemptDurations []time.Duration
+	tr := &ctxCaptureTransport{
+		rt: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			start := time.Now()
+			<-r.Context().Done()
+			attemptDurations = append(attemptDurations, time.Since(start))
+			return nil, r.Context().Err()
+		}),
+	}
+
+	parent, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	_, err := dcnl().
+		SetTransport(tr).
+		SetTimeout(50 * time.Millisecond).
+		SetRetryCount(2).
+		SetRetryDelayStrategy(RetryConstantDelayStrategy(0)).
+		AddRetryConditions(func(*Response, error) bool { return true }).
+		R().
+		SetContext(parent).
+		Get("http://example.test")
+
+	assertErrorIs(t, context.DeadlineExceeded, err)
+	assertEqual(t, 3, len(attemptDurations))
+	for i, d := range attemptDurations {
+		if d < 40*time.Millisecond {
+			t.Errorf("attempt %d returned after %v before its own timeout", i+1, d)
+		}
+	}
+}
+
+func TestRequestTimeoutContextReleasedWithoutBodyClose(t *testing.T) {
+	tr := &ctxCaptureTransport{
+		rt: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader("ok")),
+			}, nil
+		}),
+	}
+
+	parent, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	resp, err := dcnl().
+		SetTransport(tr).
+		SetTimeout(50 * time.Millisecond).
+		R().
+		SetContext(parent).
+		SetResponseDoNotParse(true).
+		Get("http://example.test")
+
+	assertNil(t, err)
+	assertNotNil(t, resp.Body)
+
+	// The caller only inspects the status code and never reads or closes the
+	// body. The per-attempt context must still expire on its own.
+	deadline := time.Now().Add(time.Second)
+	for tr.ctx.Err() == nil && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	assertNotNil(t, tr.ctx.Err(), "expected timeout context to expire without body close")
+
+	_ = resp.Body.Close()
 }
 
 // ctxCaptureTransport records the context of the outgoing request.

@@ -1952,9 +1952,6 @@ func (r *Request) isIdempotent() bool {
 }
 
 func (r *Request) withTimeout() *http.Request {
-	if _, found := r.Context().Deadline(); found {
-		return r.RawRequest
-	}
 	if r.Timeout > 0 {
 		ctx, ctxCancelFunc := context.WithTimeout(r.Context(), r.Timeout)
 		r.ctxCancelFunc = ctxCancelFunc
